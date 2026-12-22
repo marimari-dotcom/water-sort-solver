@@ -11,204 +11,78 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class SolverService : AccessibilityService() {
-
     private lateinit var wm: WindowManager
-    private var button: Button? = null
+    private lateinit var button: Button
     private var marker: View? = null
-    private var numberOverlay: View? = null
     private val empties = mutableListOf<PointF>()
     private val handler = Handler(Looper.getMainLooper())
     private var running = false
-    private var lastTapTime = 0L
 
     override fun onServiceConnected() {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        showMainButton()
+        button = Button(this)
+        button.text = "SOLVE"
+        button.setOnClickListener {
+            when {
+                running -> stop()
+                marker != null -> go()
+                else -> mark()
+            }
+        }
+        showButton()
     }
 
-    // ---------- UI ----------
-
-    private fun showMainButton() {
-        removeAllOverlays()
-        val btn = Button(this).apply {
-            text = "TURN ON SOLVER"
-            setOnClickListener { startMarking() }
-        }
-        button = btn
-        val p = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+    private fun showButton() {
+        val p = WindowManager.LayoutParams(-2, -2,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-            PixelFormat.TRANSLUCENT
-        )
+            PixelFormat.TRANSLUCENT)
         p.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-        p.y = 80
-        wm.addView(btn, p)
+        p.y = 60
+        wm.addView(button, p)
     }
 
-    private fun startMarking() {
+    private fun mark() {
         empties.clear()
-        removeAllOverlays()
-
-        val v = object : View(this) {
-            private val paint = Paint().apply {
-                color = Color.argb(180, 0, 200, 255)
-                style = Paint.Style.STROKE
-                strokeWidth = 6f
-                isAntiAlias = true
+        val v = View(this)
+        v.setBackgroundColor(0x22FFFFFF)
+        v.setOnTouchListener { _, e ->
+            if (e.action == MotionEvent.ACTION_DOWN) {
+                empties.add(PointF(e.rawX, e.rawY))
+                button.text = "GO (${empties.size} empty)"
             }
-            private val textPaint = Paint().apply {
-                color = Color.WHITE
-                textSize = 42f
-                isAntiAlias = true
-                textAlign = Paint.Align.CENTER
-            }
-
-            override fun onDraw(canvas: Canvas) {
-                super.onDraw(canvas)
-                empties.forEachIndexed { i, p ->
-                    canvas.drawCircle(p.x, p.y, 45f, paint)
-                    canvas.drawText("${i + 1}", p.x, p.y + 15f, textPaint)
-                }
-            }
-        }.apply {
-            setBackgroundColor(0x22000000)
-            setOnTouchListener { _, e ->
-                if (e.action == MotionEvent.ACTION_DOWN) {
-                    val now = System.currentTimeMillis()
-                    if (now - lastTapTime > 280) {          // debounce double-tap
-                        empties.add(PointF(e.rawX, e.rawY))
-                        lastTapTime = now
-                        button?.text = "GO (${empties.size} empty)"
-                        invalidate()
-                        toast("Empty ${empties.size} marked")
-                    }
-                }
-                true
-            }
+            true
         }
-        marker = v
-
-        val p = WindowManager.LayoutParams(
-            -1, -1,
+        val p = WindowManager.LayoutParams(-1, -1,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        )
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT)
         wm.addView(v, p)
-
-        val btn = Button(this).apply {
-            text = "Tap empty tubes then GO"
-            setOnClickListener {
-                if (empties.isEmpty()) toast("Tap the empty tubes first")
-                else go()
-            }
-        }
-        button = btn
-        val bp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-            PixelFormat.TRANSLUCENT
-        )
-        bp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-        bp.y = 80
-        wm.addView(btn, bp)
-
+        marker = v
+        wm.removeView(button)
+        showButton()
+        button.text = "Tap empty tubes"
         toast("Tap each EMPTY tube, then press GO")
     }
 
     private fun go() {
-        marker?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        marker?.let { wm.removeView(it) }
         marker = null
         running = true
-        button?.text = "STOP"
-        button?.setOnClickListener { stop() }
-        handler.postDelayed({ capture() }, 400)
+        button.text = "STOP"
+        handler.postDelayed({ capture() }, 500)
     }
 
     private fun stop() {
         running = false
         handler.removeCallbacksAndMessages(null)
-        showMainButton()
+        button.text = "SOLVE"
     }
-
-    private fun removeAllOverlays() {
-        listOf(button, marker, numberOverlay).forEach { view ->
-            try { view?.let { wm.removeView(it) } } catch (_: Exception) {}
-        }
-        button = null
-        marker = null
-        numberOverlay = null
-    }
-
-    // Clean up when service is disabled / app is force-stopped
-    override fun onDestroy() {
-        removeAllOverlays()
-        super.onDestroy()
-    }
-
-    override fun onUnbind(intent: Intent?): Boolean {
-        removeAllOverlays()
-        return super.onUnbind(intent)
-    }
-
-    // ---------- Numbers overlay (shown after detection) ----------
-
-    private fun showNumbers(rects: List<Rect>) {
-        try { numberOverlay?.let { wm.removeView(it) } } catch (_: Exception) {}
-
-        val v = object : View(this) {
-            private val bgPaint = Paint().apply {
-                color = Color.argb(160, 0, 0, 0)
-                style = Paint.Style.FILL
-                isAntiAlias = true
-            }
-            private val textPaint = Paint().apply {
-                color = Color.YELLOW
-                textSize = 48f
-                isAntiAlias = true
-                textAlign = Paint.Align.CENTER
-                typeface = Typeface.DEFAULT_BOLD
-            }
-
-            override fun onDraw(canvas: Canvas) {
-                super.onDraw(canvas)
-                rects.forEachIndexed { i, r ->
-                    val cx = r.exactCenterX()
-                    val cy = r.top - 30f
-                    canvas.drawCircle(cx, cy, 32f, bgPaint)
-                    canvas.drawText("${i + 1}", cx, cy + 16f, textPaint)
-                }
-            }
-        }
-
-        numberOverlay = v
-        val p = WindowManager.LayoutParams(
-            -1, -1,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        )
-        wm.addView(v, p)
-
-        // Auto-hide numbers after 4 seconds
-        handler.postDelayed({
-            try { numberOverlay?.let { wm.removeView(it) } } catch (_: Exception) {}
-            numberOverlay = null
-        }, 4000)
-    }
-
-    // ---------- Core logic ----------
 
     private fun toast(s: String) =
-        Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, s, Toast.LENGTH_LONG).show()
 
     private fun capture() {
         takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor,
@@ -219,42 +93,31 @@ class SolverService : AccessibilityService() {
                     r.hardwareBuffer.close()
                     Thread {
                         try {
-                            val (taps, rects) = solveScreen(bmp)
-                            handler.post {
-                                if (running) {
-                                    showNumbers(rects)          // ← numbers appear here
-                                    play(taps, 0)
-                                }
-                            }
+                            val taps = solveScreen(bmp)
+                            handler.post { if (running) play(taps, 0) }
                         } catch (e: Exception) {
-                            handler.post {
-                                toast(e.message ?: "Error")
-                                stop()
-                            }
+                            handler.post { toast("${e.message}"); stop() }
                         }
                     }.start()
                 }
                 override fun onFailure(code: Int) {
-                    toast("Screenshot failed: $code")
-                    stop()
+                    toast("Screenshot failed: $code"); stop()
                 }
             })
     }
 
     private fun tap(p: PointF) {
         val path = Path().apply { moveTo(p.x, p.y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0, 50)
+        val stroke = GestureDescription.StrokeDescription(path, 0, 60)
         dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }
 
     private fun play(taps: List<PointF>, i: Int) {
         if (!running) return
-        if (i >= taps.size) {
-            stop()
-            return
-        }
+        if (i >= taps.size) { stop(); return }
         tap(taps[i])
-        val wait = if (i % 2 == 0) 350L else 1600L
+        // short wait after picking a tube, longer while it pours
+        val wait = if (i % 2 == 0) 400L else 1800L
         handler.postDelayed({ play(taps, i + 1) }, wait)
     }
 
@@ -299,10 +162,10 @@ class SolverService : AccessibilityService() {
 
     private fun near(a: Int, b: Int) =
         abs(Color.red(a) - Color.red(b)) +
-                abs(Color.green(a) - Color.green(b)) +
-                abs(Color.blue(a) - Color.blue(b)) < 70
+        abs(Color.green(a) - Color.green(b)) +
+        abs(Color.blue(a) - Color.blue(b)) < 70
 
-    private fun solveScreen(b: Bitmap): Pair<List<PointF>, List<Rect>> {
+    private fun solveScreen(b: Bitmap): List<PointF> {
         val rects = findTubes(b)
         if (rects.isEmpty()) error("No tubes found")
         val unit = rects.maxOf { it.height() } / 4.0
@@ -310,15 +173,10 @@ class SolverService : AccessibilityService() {
         val tubes = rects.map { r ->
             val n = (r.height() / unit).roundToInt().coerceIn(1, 4)
             (0 until n).map { i ->
-                val c = b.getPixel(
-                    r.left + r.width() * 3 / 10,
-                    (r.bottom - (i + 0.5) * unit).toInt()
-                )
+                val c = b.getPixel(r.left + r.width() * 3 / 10,
+                    (r.bottom - (i + 0.5) * unit).toInt())
                 var k = palette.indexOfFirst { near(it, c) }
-                if (k < 0) {
-                    palette.add(c)
-                    k = palette.size - 1
-                }
+                if (k < 0) { palette.add(c); k = palette.size - 1 }
                 'A' + k
             }.joinToString("")
         }
@@ -359,7 +217,7 @@ class SolverService : AccessibilityService() {
 
         if (!solve((tubes + List(empties.size) { "" }).toMutableList()))
             error("No solution. Did you mark all empty tubes?")
-        return moves.flatMap { listOf(points[it.first], points[it.second]) } to rects
+        return moves.flatMap { listOf(points[it.first], points[it.second]) }
     }
 
     override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
