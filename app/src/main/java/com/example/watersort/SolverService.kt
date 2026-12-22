@@ -54,7 +54,7 @@ class SolverService : AccessibilityService() {
         super.onDestroy()
     }
 
-    // ---------- Floating Control Bar (SOLVE + Hide "X") ----------
+    // ---------- Floating Control Bar (Above Navigation Bar) ----------
 
     private fun showControlBar() {
         if (overlayHiddenByUser) return
@@ -63,7 +63,7 @@ class SolverService : AccessibilityService() {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(16, 10, 16, 10)
+            setPadding(16, 8, 16, 8)
             setBackgroundColor(0xEE222222.toInt())
         }
 
@@ -104,7 +104,7 @@ class SolverService : AccessibilityService() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = 60
+            y = 200
         }
 
         try {
@@ -381,7 +381,7 @@ class SolverService : AccessibilityService() {
     private fun liquid(c: Int): Boolean {
         val hsv = FloatArray(3)
         Color.colorToHSV(c, hsv)
-        return hsv[1] > 0.65f && hsv[2] > 0.7f
+        return hsv[1] > 0.58f && hsv[2] > 0.62f
     }
 
     private fun findTubes(b: Bitmap): List<Rect> {
@@ -390,7 +390,7 @@ class SolverService : AccessibilityService() {
         val h = b.height / s
         val seen = BooleanArray(w * h)
         val found = mutableListOf<Rect>()
-        val ys = h / 5 until h * 85 / 100
+        val ys = h / 6 until h * 88 / 100
 
         for (y in ys) {
             for (x in 0 until w) {
@@ -415,7 +415,7 @@ class SolverService : AccessibilityService() {
                     }
                 }
 
-                if (r.width() > w * 0.07 && r.height() > h * 0.025) {
+                if (r.width() > w * 0.055f && r.height() > h * 0.022f) {
                     found.add(Rect(r.left * s, r.top * s, r.right * s, r.bottom * s))
                 }
             }
@@ -427,7 +427,21 @@ class SolverService : AccessibilityService() {
     private fun near(a: Int, b: Int) =
         abs(Color.red(a) - Color.red(b)) +
             abs(Color.green(a) - Color.green(b)) +
-            abs(Color.blue(a) - Color.blue(b)) < 70
+            abs(Color.blue(a) - Color.blue(b)) < 110
+
+    private fun sampleSegmentColor(b: Bitmap, r: Rect, segIndex: Int, unit: Double): Int {
+        // Sample slightly below top edge of each liquid layer to avoid rim highlights
+        val sampleY = ((r.bottom - (segIndex + 0.35) * unit).toInt())
+            .coerceIn(0, b.height - 1)
+        val xCandidates = listOf(0.35f, 0.5f, 0.65f)
+        for (xf in xCandidates) {
+            val sx = (r.left + r.width() * xf).toInt().coerceIn(0, b.width - 1)
+            val c = b.getPixel(sx, sampleY)
+            if (liquid(c)) return c
+        }
+        val fallbackX = (r.left + r.width() * 0.5f).toInt().coerceIn(0, b.width - 1)
+        return b.getPixel(fallbackX, sampleY)
+    }
 
     private data class WaterPlan(
         val taps: List<PointF>,
@@ -445,11 +459,7 @@ class SolverService : AccessibilityService() {
         val tubes = rects.map { r ->
             val n = (r.height() / unit).roundToInt().coerceIn(1, 4)
             (0 until n).map { i ->
-                val sampleY = ((r.bottom - (i + 0.5) * unit).toInt())
-                    .coerceIn(0, b.height - 1)
-                val sampleX = (r.left + r.width() * 3 / 10)
-                    .coerceIn(0, b.width - 1)
-                val c = b.getPixel(sampleX, sampleY)
+                val c = sampleSegmentColor(b, r, i, unit)
                 var k = palette.indexOfFirst { near(it, c) }
                 if (k < 0) {
                     palette.add(c)
