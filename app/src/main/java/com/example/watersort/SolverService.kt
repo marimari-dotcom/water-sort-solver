@@ -51,16 +51,37 @@ class SolverService : AccessibilityService() {
         empties.clear()
         removeAllOverlays()
 
-        val v = View(this).apply {
-            setBackgroundColor(0x33000000)
+        val v = object : View(this) {
+            private val paint = Paint().apply {
+                color = Color.argb(180, 0, 200, 255)
+                style = Paint.Style.STROKE
+                strokeWidth = 6f
+                isAntiAlias = true
+            }
+            private val textPaint = Paint().apply {
+                color = Color.WHITE
+                textSize = 42f
+                isAntiAlias = true
+                textAlign = Paint.Align.CENTER
+            }
+
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                empties.forEachIndexed { i, p ->
+                    canvas.drawCircle(p.x, p.y, 45f, paint)
+                    canvas.drawText("${i + 1}", p.x, p.y + 15f, textPaint)
+                }
+            }
+        }.apply {
+            setBackgroundColor(0x22000000)
             setOnTouchListener { _, e ->
                 if (e.action == MotionEvent.ACTION_DOWN) {
                     val now = System.currentTimeMillis()
-                    // Ignore very fast double-taps
-                    if (now - lastTapTime > 280) {
+                    if (now - lastTapTime > 280) {          // debounce double-tap
                         empties.add(PointF(e.rawX, e.rawY))
                         lastTapTime = now
                         button?.text = "GO (${empties.size} empty)"
+                        invalidate()
                         toast("Empty ${empties.size} marked")
                     }
                 }
@@ -79,15 +100,11 @@ class SolverService : AccessibilityService() {
         )
         wm.addView(v, p)
 
-        // Re-add the button on top
         val btn = Button(this).apply {
             text = "Tap empty tubes then GO"
             setOnClickListener {
-                if (empties.isEmpty()) {
-                    toast("Tap the empty tubes first")
-                } else {
-                    go()
-                }
+                if (empties.isEmpty()) toast("Tap the empty tubes first")
+                else go()
             }
         }
         button = btn
@@ -117,20 +134,19 @@ class SolverService : AccessibilityService() {
     private fun stop() {
         running = false
         handler.removeCallbacksAndMessages(null)
-        showMainButton()          // back to "TURN ON SOLVER"
+        showMainButton()
     }
 
     private fun removeAllOverlays() {
-        try { button?.let { wm.removeView(it) } } catch (_: Exception) {}
-        try { marker?.let { wm.removeView(it) } } catch (_: Exception) {}
-        try { numberOverlay?.let { wm.removeView(it) } } catch (_: Exception) {}
+        listOf(button, marker, numberOverlay).forEach { view ->
+            try { view?.let { wm.removeView(it) } } catch (_: Exception) {}
+        }
         button = null
         marker = null
         numberOverlay = null
     }
 
-    // ---------- Cleanup (fixes button staying after close) ----------
-
+    // Clean up when service is disabled / app is force-stopped
     override fun onDestroy() {
         removeAllOverlays()
         super.onDestroy()
@@ -141,7 +157,55 @@ class SolverService : AccessibilityService() {
         return super.onUnbind(intent)
     }
 
-    // ---------- Rest of the logic (almost same as yours) ----------
+    // ---------- Numbers overlay (shown after detection) ----------
+
+    private fun showNumbers(rects: List<Rect>) {
+        try { numberOverlay?.let { wm.removeView(it) } } catch (_: Exception) {}
+
+        val v = object : View(this) {
+            private val bgPaint = Paint().apply {
+                color = Color.argb(160, 0, 0, 0)
+                style = Paint.Style.FILL
+                isAntiAlias = true
+            }
+            private val textPaint = Paint().apply {
+                color = Color.YELLOW
+                textSize = 48f
+                isAntiAlias = true
+                textAlign = Paint.Align.CENTER
+                typeface = Typeface.DEFAULT_BOLD
+            }
+
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                rects.forEachIndexed { i, r ->
+                    val cx = r.exactCenterX()
+                    val cy = r.top - 30f
+                    canvas.drawCircle(cx, cy, 32f, bgPaint)
+                    canvas.drawText("${i + 1}", cx, cy + 16f, textPaint)
+                }
+            }
+        }
+
+        numberOverlay = v
+        val p = WindowManager.LayoutParams(
+            -1, -1,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+        wm.addView(v, p)
+
+        // Auto-hide numbers after 4 seconds
+        handler.postDelayed({
+            try { numberOverlay?.let { wm.removeView(it) } } catch (_: Exception) {}
+            numberOverlay = null
+        }, 4000)
+    }
+
+    // ---------- Core logic ----------
 
     private fun toast(s: String) =
         Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
@@ -155,11 +219,10 @@ class SolverService : AccessibilityService() {
                     r.hardwareBuffer.close()
                     Thread {
                         try {
-                            val taps = solveScreen(bmp)
+                            val (taps, rects) = solveScreen(bmp)
                             handler.post {
                                 if (running) {
-                                    // Optional: show numbers
-                                    // showNumbers(rects)   ← you can add later
+                                    showNumbers(rects)          // ← numbers appear here
                                     play(taps, 0)
                                 }
                             }
@@ -239,7 +302,7 @@ class SolverService : AccessibilityService() {
                 abs(Color.green(a) - Color.green(b)) +
                 abs(Color.blue(a) - Color.blue(b)) < 70
 
-    private fun solveScreen(b: Bitmap): List<PointF> {
+    private fun solveScreen(b: Bitmap): Pair<List<PointF>, List<Rect>> {
         val rects = findTubes(b)
         if (rects.isEmpty()) error("No tubes found")
         val unit = rects.maxOf { it.height() } / 4.0
@@ -296,7 +359,7 @@ class SolverService : AccessibilityService() {
 
         if (!solve((tubes + List(empties.size) { "" }).toMutableList()))
             error("No solution. Did you mark all empty tubes?")
-        return moves.flatMap { listOf(points[it.first], points[it.second]) }
+        return moves.flatMap { listOf(points[it.first], points[it.second]) } to rects
     }
 
     override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
