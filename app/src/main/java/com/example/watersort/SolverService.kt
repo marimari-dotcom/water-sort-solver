@@ -11,78 +11,140 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class SolverService : AccessibilityService() {
+
     private lateinit var wm: WindowManager
-    private lateinit var button: Button
+    private var button: Button? = null
     private var marker: View? = null
+    private var numberOverlay: View? = null
     private val empties = mutableListOf<PointF>()
     private val handler = Handler(Looper.getMainLooper())
     private var running = false
+    private var lastTapTime = 0L
 
     override fun onServiceConnected() {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        button = Button(this)
-        button.text = "SOLVE"
-        button.setOnClickListener {
-            when {
-                running -> stop()
-                marker != null -> go()
-                else -> mark()
-            }
-        }
-        showButton()
+        showMainButton()
     }
 
-    private fun showButton() {
-        val p = WindowManager.LayoutParams(-2, -2,
+    // ---------- UI ----------
+
+    private fun showMainButton() {
+        removeAllOverlays()
+        val btn = Button(this).apply {
+            text = "TURN ON SOLVER"
+            setOnClickListener { startMarking() }
+        }
+        button = btn
+        val p = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-            PixelFormat.TRANSLUCENT)
+            PixelFormat.TRANSLUCENT
+        )
         p.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-        p.y = 60
-        wm.addView(button, p)
+        p.y = 80
+        wm.addView(btn, p)
     }
 
-    private fun mark() {
+    private fun startMarking() {
         empties.clear()
-        val v = View(this)
-        v.setBackgroundColor(0x22FFFFFF)
-        v.setOnTouchListener { _, e ->
-            if (e.action == MotionEvent.ACTION_DOWN) {
-                empties.add(PointF(e.rawX, e.rawY))
-                button.text = "GO (${empties.size} empty)"
+        removeAllOverlays()
+
+        val v = View(this).apply {
+            setBackgroundColor(0x33000000)
+            setOnTouchListener { _, e ->
+                if (e.action == MotionEvent.ACTION_DOWN) {
+                    val now = System.currentTimeMillis()
+                    // Ignore very fast double-taps
+                    if (now - lastTapTime > 280) {
+                        empties.add(PointF(e.rawX, e.rawY))
+                        lastTapTime = now
+                        button?.text = "GO (${empties.size} empty)"
+                        toast("Empty ${empties.size} marked")
+                    }
+                }
+                true
             }
-            true
         }
-        val p = WindowManager.LayoutParams(-1, -1,
+        marker = v
+
+        val p = WindowManager.LayoutParams(
+            -1, -1,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT)
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        )
         wm.addView(v, p)
-        marker = v
-        wm.removeView(button)
-        showButton()
-        button.text = "Tap empty tubes"
+
+        // Re-add the button on top
+        val btn = Button(this).apply {
+            text = "Tap empty tubes then GO"
+            setOnClickListener {
+                if (empties.isEmpty()) {
+                    toast("Tap the empty tubes first")
+                } else {
+                    go()
+                }
+            }
+        }
+        button = btn
+        val bp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        )
+        bp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        bp.y = 80
+        wm.addView(btn, bp)
+
         toast("Tap each EMPTY tube, then press GO")
     }
 
     private fun go() {
-        marker?.let { wm.removeView(it) }
+        marker?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         marker = null
         running = true
-        button.text = "STOP"
-        handler.postDelayed({ capture() }, 500)
+        button?.text = "STOP"
+        button?.setOnClickListener { stop() }
+        handler.postDelayed({ capture() }, 400)
     }
 
     private fun stop() {
         running = false
         handler.removeCallbacksAndMessages(null)
-        button.text = "SOLVE"
+        showMainButton()          // back to "TURN ON SOLVER"
     }
 
+    private fun removeAllOverlays() {
+        try { button?.let { wm.removeView(it) } } catch (_: Exception) {}
+        try { marker?.let { wm.removeView(it) } } catch (_: Exception) {}
+        try { numberOverlay?.let { wm.removeView(it) } } catch (_: Exception) {}
+        button = null
+        marker = null
+        numberOverlay = null
+    }
+
+    // ---------- Cleanup (fixes button staying after close) ----------
+
+    override fun onDestroy() {
+        removeAllOverlays()
+        super.onDestroy()
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        removeAllOverlays()
+        return super.onUnbind(intent)
+    }
+
+    // ---------- Rest of the logic (almost same as yours) ----------
+
     private fun toast(s: String) =
-        Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+        Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
 
     private fun capture() {
         takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor,
@@ -94,30 +156,42 @@ class SolverService : AccessibilityService() {
                     Thread {
                         try {
                             val taps = solveScreen(bmp)
-                            handler.post { if (running) play(taps, 0) }
+                            handler.post {
+                                if (running) {
+                                    // Optional: show numbers
+                                    // showNumbers(rects)   ← you can add later
+                                    play(taps, 0)
+                                }
+                            }
                         } catch (e: Exception) {
-                            handler.post { toast("${e.message}"); stop() }
+                            handler.post {
+                                toast(e.message ?: "Error")
+                                stop()
+                            }
                         }
                     }.start()
                 }
                 override fun onFailure(code: Int) {
-                    toast("Screenshot failed: $code"); stop()
+                    toast("Screenshot failed: $code")
+                    stop()
                 }
             })
     }
 
     private fun tap(p: PointF) {
         val path = Path().apply { moveTo(p.x, p.y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0, 60)
+        val stroke = GestureDescription.StrokeDescription(path, 0, 50)
         dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }
 
     private fun play(taps: List<PointF>, i: Int) {
         if (!running) return
-        if (i >= taps.size) { stop(); return }
+        if (i >= taps.size) {
+            stop()
+            return
+        }
         tap(taps[i])
-        // short wait after picking a tube, longer while it pours
-        val wait = if (i % 2 == 0) 400L else 1800L
+        val wait = if (i % 2 == 0) 350L else 1600L
         handler.postDelayed({ play(taps, i + 1) }, wait)
     }
 
@@ -162,8 +236,8 @@ class SolverService : AccessibilityService() {
 
     private fun near(a: Int, b: Int) =
         abs(Color.red(a) - Color.red(b)) +
-        abs(Color.green(a) - Color.green(b)) +
-        abs(Color.blue(a) - Color.blue(b)) < 70
+                abs(Color.green(a) - Color.green(b)) +
+                abs(Color.blue(a) - Color.blue(b)) < 70
 
     private fun solveScreen(b: Bitmap): List<PointF> {
         val rects = findTubes(b)
@@ -173,10 +247,15 @@ class SolverService : AccessibilityService() {
         val tubes = rects.map { r ->
             val n = (r.height() / unit).roundToInt().coerceIn(1, 4)
             (0 until n).map { i ->
-                val c = b.getPixel(r.left + r.width() * 3 / 10,
-                    (r.bottom - (i + 0.5) * unit).toInt())
+                val c = b.getPixel(
+                    r.left + r.width() * 3 / 10,
+                    (r.bottom - (i + 0.5) * unit).toInt()
+                )
                 var k = palette.indexOfFirst { near(it, c) }
-                if (k < 0) { palette.add(c); k = palette.size - 1 }
+                if (k < 0) {
+                    palette.add(c)
+                    k = palette.size - 1
+                }
                 'A' + k
             }.joinToString("")
         }
