@@ -27,7 +27,9 @@ class SolverService : AccessibilityService() {
     @Volatile private var running = false
     @Volatile private var closed = false
     private var lastTap = 0L
-    private var verifyCycles = 0
+    private var stepCount = 0
+    private var sameBoardCount = 0
+    private var lastBoardSig: String? = null
 
     override fun onServiceConnected() {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -38,8 +40,6 @@ class SolverService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
     override fun onInterrupt() { stopRun() }
     override fun onDestroy() { closeAll(); super.onDestroy() }
-
-    // ---------- Floating Control Bar ----------
 
     private fun showBar(state: String) {
         if (closed) return
@@ -61,10 +61,16 @@ class SolverService : AccessibilityService() {
             setOnClickListener {
                 when (state) {
                     "SOLVE" -> startMark()
-                    "MARK" -> if (empties.isEmpty()) toast("Tap empty bottle first") else startRun()
+                    "MARK" -> if (empties.isEmpty()) toast("Tap empty bottle first") else startRun(clearEmpties = false)
                     "RUN" -> stopRun()
                 }
             }
+        }
+
+        val contBtn = Button(this).apply {
+            text = "CONT"
+            visibility = if (state == "SOLVE" && empties.isNotEmpty()) View.VISIBLE else View.GONE
+            setOnClickListener { continueFromCurrent() }
         }
 
         val clearBtn = Button(this).apply {
@@ -83,6 +89,7 @@ class SolverService : AccessibilityService() {
         }
 
         layout.addView(mainBtn)
+        layout.addView(contBtn)
         layout.addView(clearBtn)
         layout.addView(closeBtn)
         bar = layout
@@ -155,13 +162,29 @@ class SolverService : AccessibilityService() {
         toast("Tap empty bottles, then GO")
     }
 
-    private fun startRun() {
+    private fun startRun(clearEmpties: Boolean) {
+        if (clearEmpties) empties.clear()
         removeView(marker); marker = null
         running = true
-        verifyCycles = 0
+        stepCount = 0
+        sameBoardCount = 0
+        lastBoardSig = null
         handler.removeCallbacksAndMessages(null)
         showBar("RUN")
-        handler.postDelayed({ if (running && !closed) captureAndSolve() }, 350)
+        handler.postDelayed({ if (running && !closed) loopStep() }, 500)
+    }
+
+    private fun continueFromCurrent() {
+        if (closed) return
+        removeView(marker); marker = null
+        running = true
+        stepCount = 0
+        sameBoardCount = 0
+        lastBoardSig = null
+        handler.removeCallbacksAndMessages(null)
+        showBar("RUN")
+        toast("Continuing from current screen...")
+        handler.postDelayed({ if (running && !closed) loopStep() }, 350)
     }
 
     private fun stopRun() {
@@ -184,69 +207,92 @@ class SolverService : AccessibilityService() {
         toast("Solver closed")
     }
 
-    // ---------- 1. Screenshot -> 2. Plan -> 3. Execute Batch -> Verify ----------
-
-    private fun captureAndSolve() {
+    private fun loopStep() {
         if (!running || closed) return
-        if (verifyCycles >= 8) {
-            toast("Reached max verify cycles")
+        if (stepCount >= 50) {
+            toast("Max steps reached — tap CONT to keep going")
             stopRun()
             return
         }
-        verifyCycles++
+        stepCount++
 
         takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
             override fun onSuccess(r: ScreenshotResult) {
                 val bmp = Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)
                     ?.copy(Bitmap.Config.ARGB_8888, false)
                 r.hardwareBuffer.close()
-                if (bmp == null) { toast("Screenshot bitmap null"); stopRun(); return }
+                if (bmp == null) {
+                    handler.postDelayed({ if (running && !closed) loopStep() }, 1000L)
+                    return
+                }
 
                 Thread {
                     try {
                         val rects = findTubes(bmp)
-                        val plan = planMoves(bmp, rects)
+                        val (state, pts) = extractState(bmp, rects)
                         bmp.recycle()
 
-                        if (plan.moves.isEmpty()) {
-                            toast(plan.note)
+                        val sig = state.joinToString("|")
+                        if (sig == lastBoardSig) {
+                            sameBoardCount++
+                        } else {
+                            sameBoardCount = 0
+                            lastBoardSig = sig
+                        }
+
+                        if (state.isNotEmpty() && state.all { it.isEmpty() || (it.length == 4 && it.toSet().size == 1) }) {
+                            toast("Level solved!")
                             handler.post { stopRun() }
                             return@Thread
                         }
 
-                        // Execute up to 6 moves per screenshot, then re-verify
-                        val batch = plan.moves.take(6)
-                        toast("${plan.note} (batch ${batch.size})")
-                        handler.post {
-                            if (running && !closed) {
-                                executeMoves(batch, 0) {
-                                    handler.postDelayed({
-                                        if (running && !closed) captureAndSolve()
-                                    }, 650L)
-                                }
+                        val nextMove = pickNextMove(state, avoidSameBoard = sameBoardCount >= 2)
+                        if (nextMove == null) {
+                            if (sameBoardCount >= 5) {
+                                toast("Stuck — fix mistouch, then tap CONT")
+                                handler.post { stopRun() }
+                            } else {
+                                handler.postDelayed({ if (running && !closed) loopStep() }, 1200L)
                             }
+                            return@Thread
+                        }
+
+                        val (fromIdx, toIdx) = nextMove
+                        val fromPt = pts.getOrNull(fromIdx)
+                        val toPt = pts.getOrNull(toIdx)
+                        if (fromPt == null || toPt == null) {
+                            handler.postDelayed({ if (running && !closed) loopStep() }, 900L)
+                            return@Thread
+                        }
+
+                        handler.post {
+                            if (!running || closed) return@post
+                            tap(fromPt)
+                            handler.postDelayed({
+                                if (!running || closed) return@postDelayed
+                                tap(toPt)
+                                handler.postDelayed({
+                                    if (running && !closed) loopStep()
+                                }, 1850L)
+                            }, 450L)
                         }
                     } catch (e: Exception) {
-                        Log.e(TAG, "Capture/solve failed", e)
+                        Log.e(TAG, "Step failed", e)
                         bmp.recycle()
-                        toast(e.message ?: "Error")
-                        handler.post { stopRun() }
+                        handler.postDelayed({ if (running && !closed) loopStep() }, 1200L)
                     }
                 }.start()
             }
 
             override fun onFailure(code: Int) {
-                toast("Screenshot failed ($code)")
-                stopRun()
+                toast("Screenshot err $code")
+                handler.postDelayed({ if (running && !closed) loopStep() }, 1200L)
             }
         })
     }
 
-    private data class Plan(val moves: List<Pair<PointF, PointF>>, val note: String)
-
-    private fun planMoves(b: Bitmap, rects: List<Rect>): Plan {
-        if (rects.isEmpty()) return Plan(emptyList(), "No bottles detected")
-
+    private fun extractState(b: Bitmap, rects: List<Rect>): Pair<List<String>, List<PointF>> {
+        if (rects.isEmpty()) return emptyList<String>() to empties
         val unit = rects.maxOf { it.height() } / 4.0
         val palette = mutableListOf<Int>()
 
@@ -263,20 +309,18 @@ class SolverService : AccessibilityService() {
         }
 
         val pts = rects.map { PointF(it.exactCenterX(), it.top + it.height() * 0.25f) } + empties
-        val state = (tubes + List(empties.size) { "" }).toMutableList()
+        val state = tubes + List(empties.size) { "" }
+        return state to pts
+    }
 
-        if (state.all { it.isEmpty() || (it.length == 4 && it.toSet().size == 1) }) {
-            return Plan(emptyList(), "Level already solved")
-        }
+    private fun pickNextMove(state: List<String>, avoidSameBoard: Boolean): Pair<Int, Int>? {
+        if (state.isEmpty()) return null
 
-        // Strategy A: Exact DFS
         val dfsMoves = mutableListOf<Pair<Int, Int>>()
         val seen = HashSet<String>()
-
         fun dfs(t: MutableList<String>): Boolean {
             if (t.all { it.isEmpty() || (it.length == 4 && it.toSet().size == 1) }) return true
-            if (seen.size > 150000 || !seen.add(t.joinToString("|"))) return false
-
+            if (seen.size > 80000 || !seen.add(t.joinToString("|"))) return false
             for (i in t.indices) {
                 val from = t[i]; if (from.isEmpty()) continue
                 val top = from.last()
@@ -296,65 +340,31 @@ class SolverService : AccessibilityService() {
             }
             return false
         }
-
-        if (dfs(state.toMutableList())) {
-            val taps = dfsMoves.map { (a, bIdx) -> pts[a] to pts[bIdx] }
-            return Plan(taps, "Exact: ${taps.size} pours")
+        if (!avoidSameBoard && dfs(state.toMutableList()) && dfsMoves.isNotEmpty()) {
+            return dfsMoves.first()
         }
 
-        // Strategy B: Fallback legal-pour heuristic
-        val fallback = greedyLegalMoves(state, maxMoves = 8)
-        if (fallback.isNotEmpty()) {
-            val taps = fallback.map { (a, bIdx) -> pts[a] to pts[bIdx] }
-            return Plan(taps, "Approx: ${taps.size} pours")
-        }
-
-        return Plan(emptyList(), "No legal move found")
-    }
-
-    private fun greedyLegalMoves(start: MutableList<String>, maxMoves: Int): List<Pair<Int, Int>> {
-        val t = start.toMutableList()
-        val out = mutableListOf<Pair<Int, Int>>()
-        repeat(maxMoves) {
-            var best: Triple<Int, Int, Int>? = null
-            for (i in t.indices) {
-                val from = t[i]
-                if (from.isEmpty() || (from.length == 4 && from.toSet().size == 1)) continue
-                val top = from.last()
-                val cnt = from.length - from.trimEnd(top).length
-                for (j in t.indices) {
-                    if (i == j) continue
-                    val to = t[j]
-                    if (to.length == 4) continue
-                    if (to.isNotEmpty() && to.last() != top) continue
-                    if (to.isEmpty() && cnt == from.length) continue
-                    val k = minOf(cnt, 4 - to.length)
-                    var score = k * 10
-                    if (to.isNotEmpty()) score += 25
-                    if (to.length + k == 4 && (to + top.toString().repeat(k)).toSet().size == 1) score += 50
-                    if (best == null || score > best!!.first) best = Triple(score, i, j)
-                }
-            }
-            val (_, i, j) = best ?: return out
-            val from = t[i]; val to = t[j]; val top = from.last()
+        var best: Triple<Int, Int, Int>? = null
+        for (i in state.indices) {
+            val from = state[i]
+            if (from.isEmpty() || (from.length == 4 && from.toSet().size == 1)) continue
+            val top = from.last()
             val cnt = from.length - from.trimEnd(top).length
-            val k = minOf(cnt, 4 - to.length)
-            t[i] = from.dropLast(k); t[j] = to + top.toString().repeat(k)
-            out.add(i to j)
+            for (j in state.indices) {
+                if (i == j) continue
+                val to = state[j]
+                if (to.length == 4) continue
+                if (to.isNotEmpty() && to.last() != top) continue
+                if (to.isEmpty() && cnt == from.length) continue
+                val k = minOf(cnt, 4 - to.length)
+                var score = k * 10
+                if (to.isNotEmpty()) score += 25
+                if (to.length + k == 4 && (to + top.toString().repeat(k)).toSet().size == 1) score += 50
+                if (avoidSameBoard) score += (i * 3 + j) % 11
+                if (best == null || score > best!!.first) best = Triple(score, i, j)
+            }
         }
-        return out
-    }
-
-    private fun executeMoves(moves: List<Pair<PointF, PointF>>, idx: Int, onDone: () -> Unit) {
-        if (!running || closed) return
-        if (idx >= moves.size) { onDone(); return }
-        val (fromPt, toPt) = moves[idx]
-        tap(fromPt)
-        handler.postDelayed({
-            if (!running || closed) return@postDelayed
-            tap(toPt)
-            handler.postDelayed({ executeMoves(moves, idx + 1, onDone) }, 1750L)
-        }, 420L)
+        return best?.let { it.second to it.third }
     }
 
     private fun tap(p: PointF) {
@@ -366,8 +376,6 @@ class SolverService : AccessibilityService() {
             null, null
         )
     }
-
-    // ---------- Vision & Bottle Validation ----------
 
     private fun liquid(c: Int): Boolean {
         val hsv = FloatArray(3)
@@ -429,7 +437,6 @@ class SolverService : AccessibilityService() {
 
     private fun filterRealBottles(b: Bitmap, rects: List<Rect>): List<Rect> {
         if (rects.size <= 2) return rects
-
         val widths = rects.map { it.width() }.sorted()
         val heights = rects.map { it.height() }.sorted()
         val medW = widths[widths.size / 2].coerceAtLeast(1)
@@ -439,7 +446,6 @@ class SolverService : AccessibilityService() {
             val goodSize = r.width() in (medW * 0.65).toInt()..(medW * 1.45).toInt() &&
                 r.height() in (medH * 0.60).toInt()..(medH * 1.45).toInt()
             val tallEnough = r.height() > r.width() * 1.30f && r.width() < b.width * 0.25f
-
             var liquidHits = 0
             for (yf in listOf(0.35f, 0.6f, 0.85f)) {
                 val sy = (r.top + r.height() * yf).toInt().coerceIn(0, b.height - 1)
