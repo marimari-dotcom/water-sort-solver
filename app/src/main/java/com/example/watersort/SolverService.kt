@@ -19,21 +19,30 @@ class SolverService : AccessibilityService() {
     }
 
     private lateinit var wm: WindowManager
-    private var button: Button? = null
+    private var controlBar: LinearLayout? = null
+    private var actionButton: Button? = null
+    private var clearButton: Button? = null
     private var marker: View? = null
     private var numberOverlay: View? = null
 
     private val empties = mutableListOf<PointF>()
     private val handler = Handler(Looper.getMainLooper())
     private var running = false
+    private var hiddenByUser = false
     private var lastTapTime = 0L
 
     override fun onServiceConnected() {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        showMainButton()
+        hiddenByUser = false
+        showControlBar(mode = Mode.IDLE)
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null || hiddenByUser) return
+        if (controlBar == null && !running && marker == null) {
+            showControlBar(mode = Mode.IDLE)
+        }
+    }
 
     override fun onInterrupt() {
         stop()
@@ -51,15 +60,68 @@ class SolverService : AccessibilityService() {
         super.onDestroy()
     }
 
+    private enum class Mode { IDLE, MARKING, RUNNING }
+
     // ---------- UI ----------
 
-    private fun showMainButton() {
-        removeAllOverlays()
-        val btn = Button(this).apply {
-            text = "TURN ON SOLVER"
-            setOnClickListener { startMarking() }
+    private fun showControlBar(mode: Mode) {
+        removeControlBar()
+
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(14, 8, 14, 8)
+            setBackgroundColor(0xEE222222.toInt())
         }
-        button = btn
+
+        val actionBtn = Button(this).apply {
+            text = when (mode) {
+                Mode.IDLE -> "TURN ON SOLVER"
+                Mode.MARKING -> if (empties.isEmpty()) "Tap empties" else "GO (${empties.size})"
+                Mode.RUNNING -> "STOP"
+            }
+            setOnClickListener {
+                when (mode) {
+                    Mode.IDLE -> startMarking()
+                    Mode.MARKING -> {
+                        if (empties.isEmpty()) toast("Tap the empty tubes first")
+                        else go()
+                    }
+                    Mode.RUNNING -> stop()
+                }
+            }
+        }
+
+        val clrBtn = Button(this).apply {
+            text = "CLEAR"
+            visibility = if (mode == Mode.MARKING) View.VISIBLE else View.GONE
+            setOnClickListener {
+                empties.clear()
+                marker?.invalidate()
+                refreshActionText(Mode.MARKING)
+                toast("Cleared empty markers")
+            }
+        }
+
+        val closeBtn = Button(this).apply {
+            text = "✕"
+            minWidth = 0
+            minimumWidth = 0
+            setOnClickListener {
+                stop()
+                hiddenByUser = true
+                removeAllOverlays()
+                toast("Solver closed")
+            }
+        }
+
+        bar.addView(actionBtn)
+        bar.addView(clrBtn)
+        bar.addView(closeBtn)
+
+        actionButton = actionBtn
+        clearButton = clrBtn
+        controlBar = bar
 
         val p = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -73,19 +135,42 @@ class SolverService : AccessibilityService() {
         }
 
         try {
-            wm.addView(btn, p)
+            wm.addView(bar, p)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to show main button", e)
+            Log.e(TAG, "Failed to show controlBar", e)
         }
     }
 
+    private fun refreshActionText(mode: Mode) {
+        handler.post {
+            actionButton?.text = when (mode) {
+                Mode.IDLE -> "TURN ON SOLVER"
+                Mode.MARKING -> if (empties.isEmpty()) "Tap empties" else "GO (${empties.size})"
+                Mode.RUNNING -> "STOP"
+            }
+        }
+    }
+
+    private fun removeControlBar() {
+        controlBar?.let {
+            try {
+                wm.removeView(it)
+            } catch (_: Exception) {
+            }
+        }
+        controlBar = null
+        actionButton = null
+        clearButton = null
+    }
+
     private fun startMarking() {
+        hiddenByUser = false
         empties.clear()
         removeMarkerAndNumbers()
 
         val v = object : View(this) {
             private val paint = Paint().apply {
-                color = Color.argb(190, 0, 200, 255)
+                color = Color.argb(200, 0, 200, 255)
                 style = Paint.Style.STROKE
                 strokeWidth = 6f
                 isAntiAlias = true
@@ -113,7 +198,7 @@ class SolverService : AccessibilityService() {
                     if (now - lastTapTime > 280) {
                         empties.add(PointF(e.rawX, e.rawY))
                         lastTapTime = now
-                        button?.text = "GO (${empties.size} empty)"
+                        refreshActionText(Mode.MARKING)
                         invalidate()
                         toast("Empty ${empties.size} marked")
                     }
@@ -139,14 +224,8 @@ class SolverService : AccessibilityService() {
             Log.e(TAG, "Failed to show marker", e)
         }
 
-        button?.apply {
-            text = "Tap empty tubes then GO"
-            setOnClickListener {
-                if (empties.isEmpty()) toast("Tap the empty tubes first")
-                else go()
-            }
-        }
-        toast("Tap each EMPTY tube, then press GO")
+        showControlBar(mode = Mode.MARKING)
+        toast("Tap empty tubes, then GO (or ✕ to close)")
     }
 
     private fun go() {
@@ -158,18 +237,17 @@ class SolverService : AccessibilityService() {
         }
         marker = null
         running = true
-
-        button?.apply {
-            text = "STOP"
-            setOnClickListener { stop() }
-        }
+        showControlBar(mode = Mode.RUNNING)
         handler.postDelayed({ capture() }, 450)
     }
 
     private fun stop() {
         running = false
         handler.removeCallbacksAndMessages(null)
-        showMainButton()
+        removeMarkerAndNumbers()
+        if (!hiddenByUser) {
+            showControlBar(mode = Mode.IDLE)
+        }
     }
 
     private fun removeMarkerAndNumbers() {
@@ -185,11 +263,7 @@ class SolverService : AccessibilityService() {
 
     private fun removeAllOverlays() {
         removeMarkerAndNumbers()
-        try {
-            button?.let { wm.removeView(it) }
-        } catch (_: Exception) {
-        }
-        button = null
+        removeControlBar()
     }
 
     // ---------- Numbers overlay (shown after detection) ----------
