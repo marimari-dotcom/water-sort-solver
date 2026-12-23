@@ -2,7 +2,6 @@ package com.example.watersort
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
-import android.content.Intent
 import android.graphics.*
 import android.os.*
 import android.util.Log
@@ -19,109 +18,74 @@ class SolverService : AccessibilityService() {
     }
 
     private lateinit var wm: WindowManager
-    private var controlBar: LinearLayout? = null
-    private var actionButton: Button? = null
-    private var clearButton: Button? = null
+    private var bar: LinearLayout? = null
     private var marker: View? = null
-    private var numberOverlay: View? = null
+    private var numbersView: View? = null
 
     private val empties = mutableListOf<PointF>()
     private val handler = Handler(Looper.getMainLooper())
-    private var running = false
-    private var hiddenByUser = false
-    private var lastTapTime = 0L
+
+    @Volatile private var running = false
+    @Volatile private var closed = false
+    private var lastTap = 0L
 
     override fun onServiceConnected() {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        hiddenByUser = false
-        showControlBar(mode = Mode.IDLE)
+        closed = false
+        showBar("SOLVE")
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null || hiddenByUser) return
-        if (controlBar == null && !running && marker == null) {
-            showControlBar(mode = Mode.IDLE)
-        }
-    }
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onInterrupt() { stopRun() }
+    override fun onDestroy() { closeAll(); super.onDestroy() }
 
-    override fun onInterrupt() {
-        stop()
-    }
+    // ---------- Floating Bar (with Close ✕) ----------
 
-    override fun onUnbind(intent: Intent?): Boolean {
-        stop()
-        removeAllOverlays()
-        return super.onUnbind(intent)
-    }
+    private fun showBar(state: String) {
+        if (closed) return
+        removeView(bar); bar = null
 
-    override fun onDestroy() {
-        stop()
-        removeAllOverlays()
-        super.onDestroy()
-    }
-
-    private enum class Mode { IDLE, MARKING, RUNNING }
-
-    // ---------- UI ----------
-
-    private fun showControlBar(mode: Mode) {
-        removeControlBar()
-
-        val bar = LinearLayout(this).apply {
+        val layout = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(14, 8, 14, 8)
-            setBackgroundColor(0xEE222222.toInt())
+            setPadding(12, 8, 12, 8)
+            setBackgroundColor(0xEE181818.toInt())
         }
 
-        val actionBtn = Button(this).apply {
-            text = when (mode) {
-                Mode.IDLE -> "TURN ON SOLVER"
-                Mode.MARKING -> if (empties.isEmpty()) "Tap empties" else "GO (${empties.size})"
-                Mode.RUNNING -> "STOP"
+        val mainBtn = Button(this).apply {
+            text = when (state) {
+                "MARK" -> if (empties.isEmpty()) "Tap empty" else "GO (${empties.size})"
+                "RUN" -> "STOP"
+                else -> "SOLVE"
             }
             setOnClickListener {
-                when (mode) {
-                    Mode.IDLE -> startMarking()
-                    Mode.MARKING -> {
-                        if (empties.isEmpty()) toast("Tap the empty tubes first")
-                        else go()
-                    }
-                    Mode.RUNNING -> stop()
+                when (state) {
+                    "SOLVE" -> startMark()
+                    "MARK" -> if (empties.isEmpty()) toast("Tap empty bottle first") else startRun()
+                    "RUN" -> stopRun()
                 }
             }
         }
 
-        val clrBtn = Button(this).apply {
-            text = "CLEAR"
-            visibility = if (mode == Mode.MARKING) View.VISIBLE else View.GONE
+        val clearBtn = Button(this).apply {
+            text = "CLR"
+            visibility = if (state == "MARK") View.VISIBLE else View.GONE
             setOnClickListener {
                 empties.clear()
                 marker?.invalidate()
-                refreshActionText(Mode.MARKING)
-                toast("Cleared empty markers")
+                showBar("MARK")
             }
         }
 
         val closeBtn = Button(this).apply {
             text = "✕"
-            minWidth = 0
-            minimumWidth = 0
-            setOnClickListener {
-                stop()
-                hiddenByUser = true
-                removeAllOverlays()
-                toast("Solver closed")
-            }
+            setOnClickListener { closeAll() }
         }
 
-        bar.addView(actionBtn)
-        bar.addView(clrBtn)
-        bar.addView(closeBtn)
-
-        actionButton = actionBtn
-        clearButton = clrBtn
-        controlBar = bar
+        layout.addView(mainBtn)
+        layout.addView(clearBtn)
+        layout.addView(closeBtn)
+        bar = layout
 
         val p = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -131,76 +95,47 @@ class SolverService : AccessibilityService() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = 120
+            y = 140
         }
-
-        try {
-            wm.addView(bar, p)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to show controlBar", e)
-        }
+        addView(layout, p)
     }
 
-    private fun refreshActionText(mode: Mode) {
-        handler.post {
-            actionButton?.text = when (mode) {
-                Mode.IDLE -> "TURN ON SOLVER"
-                Mode.MARKING -> if (empties.isEmpty()) "Tap empties" else "GO (${empties.size})"
-                Mode.RUNNING -> "STOP"
-            }
-        }
+    private fun hitBar(x: Float, y: Float): Boolean {
+        val b = bar ?: return false
+        val loc = IntArray(2).also { b.getLocationOnScreen(it) }
+        return x in (loc[0] - 24f)..(loc[0] + b.width + 24f) &&
+            y in (loc[1] - 24f)..(loc[1] + b.height + 24f)
     }
 
-    private fun removeControlBar() {
-        controlBar?.let {
-            try {
-                wm.removeView(it)
-            } catch (_: Exception) {
-            }
-        }
-        controlBar = null
-        actionButton = null
-        clearButton = null
-    }
-
-    private fun startMarking() {
-        hiddenByUser = false
+    private fun startMark() {
         empties.clear()
-        removeMarkerAndNumbers()
+        removeView(marker); marker = null
+        removeView(numbersView); numbersView = null
 
         val v = object : View(this) {
-            private val paint = Paint().apply {
-                color = Color.argb(200, 0, 200, 255)
-                style = Paint.Style.STROKE
-                strokeWidth = 6f
-                isAntiAlias = true
+            private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.CYAN; style = Paint.Style.STROKE; strokeWidth = 6f
             }
-            private val textPaint = Paint().apply {
-                color = Color.WHITE
-                textSize = 42f
-                isAntiAlias = true
-                textAlign = Paint.Align.CENTER
+            private val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE; textSize = 38f; textAlign = Paint.Align.CENTER
                 typeface = Typeface.DEFAULT_BOLD
             }
-
             override fun onDraw(canvas: Canvas) {
-                super.onDraw(canvas)
-                empties.forEachIndexed { i, p ->
-                    canvas.drawCircle(p.x, p.y, 45f, paint)
-                    canvas.drawText("E${i + 1}", p.x, p.y + 15f, textPaint)
+                empties.forEachIndexed { i, pt ->
+                    canvas.drawCircle(pt.x, pt.y, 42f, ring)
+                    canvas.drawText("E${i + 1}", pt.x, pt.y + 13f, txt)
                 }
             }
         }.apply {
             setBackgroundColor(0x22000000)
             setOnTouchListener { _, e ->
-                if (e.action == MotionEvent.ACTION_DOWN) {
+                if (e.action == MotionEvent.ACTION_DOWN && !hitBar(e.rawX, e.rawY)) {
                     val now = SystemClock.uptimeMillis()
-                    if (now - lastTapTime > 280) {
+                    if (now - lastTap > 260) {
                         empties.add(PointF(e.rawX, e.rawY))
-                        lastTapTime = now
-                        refreshActionText(Mode.MARKING)
+                        lastTap = now
                         invalidate()
-                        toast("Empty ${empties.size} marked")
+                        showBar("MARK")
                     }
                 }
                 true
@@ -209,277 +144,126 @@ class SolverService : AccessibilityService() {
 
         marker = v
         val p = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
+            -1, -1,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         )
-
-        try {
-            wm.addView(v, p)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to show marker", e)
-        }
-
-        showControlBar(mode = Mode.MARKING)
-        toast("Tap empty tubes, then GO (or ✕ to close)")
+        addView(v, p)
+        showBar("MARK")
+        toast("Tap empty bottles, then GO")
     }
 
-    private fun go() {
-        marker?.let {
-            try {
-                wm.removeView(it)
-            } catch (_: Exception) {
-            }
-        }
-        marker = null
+    private fun startRun() {
+        removeView(marker); marker = null
         running = true
-        showControlBar(mode = Mode.RUNNING)
-        handler.postDelayed({ capture() }, 450)
+        handler.removeCallbacksAndMessages(null)
+        showBar("RUN")
+        handler.postDelayed({ if (running && !closed) captureAndSolve() }, 350)
     }
 
-    private fun stop() {
+    private fun stopRun() {
         running = false
         handler.removeCallbacksAndMessages(null)
-        removeMarkerAndNumbers()
-        if (!hiddenByUser) {
-            showControlBar(mode = Mode.IDLE)
+        removeView(marker); marker = null
+        removeView(numbersView); numbersView = null
+        if (!closed) showBar("SOLVE")
+    }
+
+    private fun closeAll() {
+        closed = true
+        running = false
+        handler.removeCallbacksAndMessages(null)
+        empties.clear()
+        removeView(marker); marker = null
+        removeView(numbersView); numbersView = null
+        removeView(bar); bar = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try { disableSelf() } catch (_: Exception) {}
         }
+        toast("Solver closed")
     }
 
-    private fun removeMarkerAndNumbers() {
-        listOf(marker, numberOverlay).forEach { view ->
-            try {
-                view?.let { wm.removeView(it) }
-            } catch (_: Exception) {
-            }
-        }
-        marker = null
-        numberOverlay = null
-    }
-
-    private fun removeAllOverlays() {
-        removeMarkerAndNumbers()
-        removeControlBar()
-    }
-
-    // ---------- Numbers overlay (shown after detection) ----------
+    // ---------- Numbers Overlay ----------
 
     private fun showNumbers(rects: List<Rect>) {
-        try {
-            numberOverlay?.let { wm.removeView(it) }
-        } catch (_: Exception) {
-        }
-
+        removeView(numbersView); numbersView = null
         val v = object : View(this) {
-            private val bgPaint = Paint().apply {
-                color = Color.argb(180, 0, 0, 0)
-                style = Paint.Style.FILL
-                isAntiAlias = true
-            }
-            private val textPaint = Paint().apply {
-                color = Color.YELLOW
-                textSize = 44f
-                isAntiAlias = true
-                textAlign = Paint.Align.CENTER
+            private val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(200, 0, 0, 0) }
+            private val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.YELLOW; textSize = 42f; textAlign = Paint.Align.CENTER
                 typeface = Typeface.DEFAULT_BOLD
             }
-
             override fun onDraw(canvas: Canvas) {
-                super.onDraw(canvas)
                 rects.forEachIndexed { i, r ->
                     val cx = r.exactCenterX()
-                    val cy = (r.top - 32f).coerceAtLeast(60f)
-                    canvas.drawCircle(cx, cy, 32f, bgPaint)
-                    canvas.drawText("${i + 1}", cx, cy + 15f, textPaint)
+                    val cy = (r.top - 30f).coerceAtLeast(60f)
+                    canvas.drawCircle(cx, cy, 30f, bg)
+                    canvas.drawText("${i + 1}", cx, cy + 14f, txt)
                 }
             }
         }
-
-        numberOverlay = v
+        numbersView = v
         val p = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
+            -1, -1,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         )
-
-        try {
-            wm.addView(v, p)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to show numbers", e)
-        }
-
-        handler.postDelayed({
-            try {
-                numberOverlay?.let { wm.removeView(it) }
-            } catch (_: Exception) {
-            }
-            numberOverlay = null
-        }, 4000)
+        addView(v, p)
     }
 
-    // ---------- Core logic ----------
+    // ---------- 1. Screenshot -> 2. Think/Plan -> 3. Execute ----------
 
-    private fun toast(s: String) {
-        handler.post {
-            Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
-        }
-    }
+    private fun captureAndSolve() {
+        if (!running || closed) return
+        takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+            override fun onSuccess(r: ScreenshotResult) {
+                val bmp = Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)
+                    ?.copy(Bitmap.Config.ARGB_8888, false)
+                r.hardwareBuffer.close()
+                if (bmp == null) { toast("Screenshot bitmap null"); stopRun(); return }
 
-    private fun capture() {
-        if (!running) return
-        takeScreenshot(
-            Display.DEFAULT_DISPLAY,
-            mainExecutor,
-            object : TakeScreenshotCallback {
-                override fun onSuccess(r: ScreenshotResult) {
-                    val bmp = Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)
-                        ?.copy(Bitmap.Config.ARGB_8888, false)
-                    r.hardwareBuffer.close()
+                Thread {
+                    try {
+                        val rects = findTubes(bmp)
+                        handler.post { if (running && !closed) showNumbers(rects) }
 
-                    if (bmp == null) {
-                        toast("Bitmap conversion failed")
-                        stop()
-                        return
-                    }
+                        val plan = planMoves(bmp, rects)
+                        bmp.recycle()
 
-                    Thread {
-                        try {
-                            val (taps, rects) = solveScreen(bmp)
-                            handler.post {
-                                if (running) {
-                                    showNumbers(rects)
-                                    play(taps, 0)
-                                }
-                            }
-                        } catch (e: Exception) {
-                            Log.e(TAG, "Solve error", e)
-                            toast(e.message ?: "Error")
-                            stop()
-                        } finally {
-                            bmp.recycle()
+                        if (plan.moves.isEmpty()) {
+                            toast(plan.note)
+                            handler.post { stopRun() }
+                            return@Thread
                         }
-                    }.start()
-                }
 
-                override fun onFailure(code: Int) {
-                    toast("Screenshot failed: $code")
-                    stop()
-                }
-            }
-        )
-    }
-
-    private fun tap(p: PointF) {
-        val path = Path().apply { moveTo(p.x, p.y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0, 60)
-        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
-    }
-
-    private fun play(taps: List<PointF>, i: Int) {
-        if (!running) return
-        if (i >= taps.size) {
-            stop()
-            return
-        }
-        tap(taps[i])
-        val wait = if (i % 2 == 0) 450L else 1850L
-        handler.postDelayed({ play(taps, i + 1) }, wait)
-    }
-
-    private fun liquid(c: Int): Boolean {
-        val hsv = FloatArray(3)
-        Color.colorToHSV(c, hsv)
-        return hsv[1] > 0.52f && hsv[2] > 0.55f
-    }
-
-    private fun mergeSplitTubes(rects: List<Rect>, fallbackHeight: Int, screenHeight: Int): List<Rect> {
-        val sorted = rects.sortedWith(compareBy({ it.left }, { it.top }))
-        val merged = mutableListOf<Rect>()
-
-        for (r in sorted) {
-            val idx = merged.indexOfFirst { m ->
-                val overlapX = minOf(m.right, r.right) - maxOf(m.left, r.left)
-                val minW = minOf(m.width(), r.width()).coerceAtLeast(1)
-                val sameColumn = overlapX > minW * 0.55f
-                val closeY = (r.top - m.bottom) in -fallbackHeight..(fallbackHeight / 2)
-                sameColumn && closeY
-            }
-            if (idx >= 0) merged[idx].union(r) else merged.add(Rect(r))
-        }
-
-        val bandH = (screenHeight / 6).coerceAtLeast(1)
-        return merged.sortedWith(compareBy({ it.top / bandH }, { it.left }))
-    }
-
-    private fun findTubes(b: Bitmap): List<Rect> {
-        val s = 4
-        val w = b.width / s
-        val h = b.height / s
-        val seen = BooleanArray(w * h)
-        val found = mutableListOf<Rect>()
-        val ys = h / 6 until h * 88 / 100
-
-        for (y in ys) {
-            for (x in 0 until w) {
-                if (seen[y * w + x] || !liquid(b.getPixel(x * s, y * s))) continue
-                val r = Rect(x, y, x, y)
-                val stack = ArrayDeque<Int>()
-                stack.add(y * w + x)
-                seen[y * w + x] = true
-
-                while (stack.isNotEmpty()) {
-                    val p = stack.removeLast()
-                    r.union(p % w, p / w)
-                    for ((dx, dy) in listOf(1 to 0, -1 to 0, 0 to 1, 0 to -1)) {
-                        val nx = p % w + dx
-                        val ny = p / w + dy
-                        if (nx !in 0 until w || ny !in ys) continue
-                        val n = ny * w + nx
-                        if (!seen[n] && liquid(b.getPixel(nx * s, ny * s))) {
-                            seen[n] = true
-                            stack.add(n)
-                        }
+                        toast(plan.note)
+                        handler.post { if (running && !closed) executeMoves(plan.moves, 0) }
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Capture/solve failed", e)
+                        bmp.recycle()
+                        toast(e.message ?: "Error")
+                        handler.post { stopRun() }
                     }
-                }
-
-                if (r.width() > w * 0.055f && r.height() > h * 0.022f) {
-                    found.add(Rect(r.left * s, r.top * s, r.right * s, r.bottom * s))
-                }
+                }.start()
             }
-        }
 
-        if (found.isEmpty()) return emptyList()
-        val maxH = found.maxOf { it.height() }
-        val filtered = found.filter { it.height() >= maxH * 0.22f }.ifEmpty { found }
-        return mergeSplitTubes(filtered, maxH, b.height)
+            override fun onFailure(code: Int) {
+                toast("Screenshot failed ($code)")
+                stopRun()
+            }
+        })
     }
 
-    private fun near(a: Int, b: Int) =
-        abs(Color.red(a) - Color.red(b)) +
-            abs(Color.green(a) - Color.green(b)) +
-            abs(Color.blue(a) - Color.blue(b)) < 75
+    private data class Plan(val moves: List<Pair<PointF, PointF>>, val note: String)
 
-    private fun sampleColor(b: Bitmap, r: Rect, segIndex: Int, unit: Double): Int {
-        val sy = ((r.bottom - (segIndex + 0.45) * unit).toInt()).coerceIn(0, b.height - 1)
-        for (xf in listOf(0.3f, 0.5f, 0.7f)) {
-            val sx = (r.left + r.width() * xf).toInt().coerceIn(0, b.width - 1)
-            val c = b.getPixel(sx, sy)
-            if (liquid(c)) return c
-        }
-        return b.getPixel((r.left + r.width() * 0.5f).toInt().coerceIn(0, b.width - 1), sy)
-    }
-
-    private fun solveScreen(b: Bitmap): Pair<List<PointF>, List<Rect>> {
-        val rects = findTubes(b)
-        if (rects.isEmpty()) error("No tubes found")
+    private fun planMoves(b: Bitmap, rects: List<Rect>): Plan {
+        if (rects.isEmpty()) return Plan(emptyList(), "No bottles detected")
 
         val unit = rects.maxOf { it.height() } / 4.0
         val palette = mutableListOf<Int>()
@@ -487,66 +271,185 @@ class SolverService : AccessibilityService() {
         val tubes = rects.map { r ->
             val n = (r.height() / unit).roundToInt().coerceIn(1, 4)
             (0 until n).map { i ->
-                val c = sampleColor(b, r, i, unit)
+                val sy = (r.bottom - (i + 0.45) * unit).toInt().coerceIn(0, b.height - 1)
+                val sx = (r.left + r.width() * 0.5f).toInt().coerceIn(0, b.width - 1)
+                val c = b.getPixel(sx, sy)
                 var k = palette.indexOfFirst { near(it, c) }
-                if (k < 0) {
-                    palette.add(c)
-                    k = palette.size - 1
-                }
+                if (k < 0) { palette.add(c); k = palette.size - 1 }
                 'A' + k
             }.joinToString("")
         }
 
-        val counts = tubes.joinToString("").groupingBy { it }.eachCount()
-        if (counts.values.any { it != 4 }) {
-            Log.w(TAG, "Color count mismatch: $counts | tubes=$tubes")
-            error("Color reading failed. Restart the level first")
-        }
+        val pts = rects.map { PointF(it.exactCenterX(), it.top + it.height() * 0.35f) } + empties
+        val state = (tubes + List(empties.size) { "" }).toMutableList()
 
-        val tubePoints = rects.map {
-            PointF(it.exactCenterX(), (it.top + it.height() * 0.35f).coerceAtLeast(it.exactCenterY()))
-        }
-        val points = tubePoints + empties
+        // Strategy A: Exact DFS search
+        val dfsMoves = mutableListOf<Pair<Int, Int>>()
+        val seen = HashSet<String>()
 
-        val moves = mutableListOf<Pair<Int, Int>>()
-        val visited = HashSet<String>()
-
-        fun solve(t: MutableList<String>): Boolean {
+        fun dfs(t: MutableList<String>): Boolean {
             if (t.all { it.isEmpty() || (it.length == 4 && it.toSet().size == 1) }) return true
-            if (visited.size > 200000) return false
-            if (!visited.add(t.joinToString("|"))) return false
+            if (seen.size > 150000 || !seen.add(t.joinToString("|"))) return false
 
             for (i in t.indices) {
-                val from = t[i]
-                if (from.isEmpty()) continue
+                val from = t[i]; if (from.isEmpty()) continue
                 val top = from.last()
-                val count = from.length - from.trimEnd(top).length
-
+                val cnt = from.length - from.trimEnd(top).length
                 for (j in t.indices.sortedBy { t[it].isEmpty() }) {
                     val to = t[j]
                     if (i == j || to.length == 4) continue
                     if (to.isNotEmpty() && to.last() != top) continue
-                    if (to.isEmpty() && count == from.length) continue
-
-                    val k = minOf(count, 4 - to.length)
-                    t[i] = from.dropLast(k)
-                    t[j] = to + top.toString().repeat(k)
-                    moves.add(i to j)
-
-                    if (solve(t)) return true
-
-                    moves.removeAt(moves.size - 1)
-                    t[i] = from
-                    t[j] = to
+                    if (to.isEmpty() && cnt == from.length) continue
+                    val k = minOf(cnt, 4 - to.length)
+                    t[i] = from.dropLast(k); t[j] = to + top.toString().repeat(k)
+                    dfsMoves.add(i to j)
+                    if (dfs(t)) return true
+                    dfsMoves.removeAt(dfsMoves.size - 1)
+                    t[i] = from; t[j] = to
                 }
             }
             return false
         }
 
-        if (!solve((tubes + List(empties.size) { "" }).toMutableList())) {
-            error("No solution. Did you mark all empty tubes?")
+        if (dfs(state.toMutableList())) {
+            val taps = dfsMoves.map { (a, bIdx) -> pts[a] to pts[bIdx] }
+            return Plan(taps, "Exact solution: ${taps.size} pours")
         }
 
-        return moves.flatMap { listOf(points[it.first], points[it.second]) } to rects
+        // Strategy B: Fallback legal-pour heuristic (when color counts aren't exact 4s)
+        val fallback = greedyLegalMoves(state, maxMoves = 16)
+        if (fallback.isNotEmpty()) {
+            val taps = fallback.map { (a, bIdx) -> pts[a] to pts[bIdx] }
+            return Plan(taps, "Approx plan: ${taps.size} pours")
+        }
+
+        return Plan(emptyList(), "No legal move found")
+    }
+
+    private fun greedyLegalMoves(start: MutableList<String>, maxMoves: Int): List<Pair<Int, Int>> {
+        val t = start.toMutableList()
+        val out = mutableListOf<Pair<Int, Int>>()
+        repeat(maxMoves) {
+            var best: Triple<Int, Int, Int>? = null // (score, from, to)
+            for (i in t.indices) {
+                val from = t[i]
+                if (from.isEmpty() || (from.length == 4 && from.toSet().size == 1)) continue
+                val top = from.last()
+                val cnt = from.length - from.trimEnd(top).length
+                for (j in t.indices) {
+                    if (i == j) continue
+                    val to = t[j]
+                    if (to.length == 4) continue
+                    if (to.isNotEmpty() && to.last() != top) continue
+                    if (to.isEmpty() && cnt == from.length) continue
+                    val k = minOf(cnt, 4 - to.length)
+                    var score = k * 10
+                    if (to.isNotEmpty()) score += 25
+                    if (to.length + k == 4 && (to + top.toString().repeat(k)).toSet().size == 1) score += 50
+                    if (best == null || score > best!!.first) best = Triple(score, i, j)
+                }
+            }
+            val (_, i, j) = best ?: return out
+            val from = t[i]; val to = t[j]; val top = from.last()
+            val cnt = from.length - from.trimEnd(top).length
+            val k = minOf(cnt, 4 - to.length)
+            t[i] = from.dropLast(k); t[j] = to + top.toString().repeat(k)
+            out.add(i to j)
+        }
+        return out
+    }
+
+    private fun executeMoves(moves: List<Pair<PointF, PointF>>, idx: Int) {
+        if (!running || closed) return
+        if (idx >= moves.size) { toast("Execution done"); stopRun(); return }
+        val (fromPt, toPt) = moves[idx]
+        tap(fromPt)
+        handler.postDelayed({
+            if (!running || closed) return@postDelayed
+            tap(toPt)
+            handler.postDelayed({ executeMoves(moves, idx + 1) }, 1750L)
+        }, 420L)
+    }
+
+    private fun tap(p: PointF) {
+        val path = Path().apply { moveTo(p.x, p.y) }
+        dispatchGesture(
+            GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0, 60))
+                .build(),
+            null, null
+        )
+    }
+
+    // ---------- Vision Helpers ----------
+
+    private fun liquid(c: Int): Boolean {
+        val hsv = FloatArray(3)
+        Color.colorToHSV(c, hsv)
+        return hsv[1] > 0.45f && hsv[2] > 0.45f
+    }
+
+    private fun near(a: Int, b: Int) =
+        abs(Color.red(a) - Color.red(b)) +
+            abs(Color.green(a) - Color.green(b)) +
+            abs(Color.blue(a) - Color.blue(b)) < 95
+
+    private fun findTubes(b: Bitmap): List<Rect> {
+        val s = 4
+        val w = b.width / s; val h = b.height / s
+        val seen = BooleanArray(w * h)
+        val raw = mutableListOf<Rect>()
+        val ys = h / 6 until h * 88 / 100
+
+        for (y in ys) for (x in 0 until w) {
+            if (seen[y * w + x] || !liquid(b.getPixel(x * s, y * s))) continue
+            val r = Rect(x, y, x, y)
+            val q = ArrayDeque<Int>().apply { add(y * w + x) }
+            seen[y * w + x] = true
+            while (q.isNotEmpty()) {
+                val p = q.removeLast()
+                r.union(p % w, p / w)
+                for ((dx, dy) in listOf(1 to 0, -1 to 0, 0 to 1, 0 to -1)) {
+                    val nx = p % w + dx; val ny = p / w + dy
+                    if (nx in 0 until w && ny in ys) {
+                        val n = ny * w + nx
+                        if (!seen[n] && liquid(b.getPixel(nx * s, ny * s))) {
+                            seen[n] = true; q.add(n)
+                        }
+                    }
+                }
+            }
+            if (r.width() > w * 0.05f && r.height() > h * 0.02f) {
+                raw.add(Rect(r.left * s, r.top * s, r.right * s, r.bottom * s))
+            }
+        }
+        if (raw.isEmpty()) return emptyList()
+
+        val maxH = raw.maxOf { it.height() }
+        val merged = mutableListOf<Rect>()
+        for (r in raw.filter { it.height() >= maxH * 0.2f }.sortedWith(compareBy({ it.left }, { it.top }))) {
+            val idx = merged.indexOfFirst { m ->
+                val ov = minOf(m.right, r.right) - maxOf(m.left, r.left)
+                ov > minOf(m.width(), r.width()) * 0.5f && (r.top - m.bottom) in -maxH..(maxH / 2)
+            }
+            if (idx >= 0) merged[idx].union(r) else merged.add(Rect(r))
+        }
+        return merged.sortedWith(compareBy({ it.top / (b.height / 6).coerceAtLeast(1) }, { it.left }))
+    }
+
+    private fun toast(msg: String) = handler.post {
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun addView(v: View?, p: WindowManager.LayoutParams) {
+        if (v == null) return
+        try { wm.addView(v, p) } catch (_: Exception) {}
+    }
+
+    private fun removeView(v: View?) {
+        if (v == null) return
+        try { wm.removeViewImmediate(v) } catch (_: Exception) {
+            try { wm.removeView(v) } catch (_: Exception) {}
+        }
     }
 }
