@@ -5,6 +5,7 @@ import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.graphics.*
 import android.os.*
+import android.util.Log
 import android.view.*
 import android.view.accessibility.AccessibilityEvent
 import android.widget.*
@@ -12,6 +13,10 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class SolverService : AccessibilityService() {
+
+    companion object {
+        private const val TAG = "SolverService"
+    }
 
     private lateinit var wm: WindowManager
     private var controlBar: LinearLayout? = null
@@ -109,7 +114,8 @@ class SolverService : AccessibilityService() {
 
         try {
             wm.addView(bar, params)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to add controlBar", e)
         }
     }
 
@@ -194,7 +200,8 @@ class SolverService : AccessibilityService() {
         try {
             wm.addView(v, params)
             markerView = v
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to add markerView", e)
         }
 
         showControlBar()
@@ -253,7 +260,8 @@ class SolverService : AccessibilityService() {
         try {
             wm.addView(v, params)
             labelsOverlay = v
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to add labelsOverlay", e)
         }
     }
 
@@ -341,6 +349,7 @@ class SolverService : AccessibilityService() {
                                 }
                             }
                         } catch (e: Exception) {
+                            Log.e(TAG, "Solve failed", e)
                             toast(e.message ?: "Solve failed")
                             stopSolving()
                         } finally {
@@ -384,6 +393,30 @@ class SolverService : AccessibilityService() {
         return hsv[1] > 0.58f && hsv[2] > 0.62f
     }
 
+    private fun mergeSplitTubes(rects: List<Rect>, fallbackHeight: Int, screenHeight: Int): List<Rect> {
+        val sorted = rects.sortedWith(compareBy({ it.left }, { it.top }))
+        val merged = mutableListOf<Rect>()
+
+        for (r in sorted) {
+            val targetIdx = merged.indexOfFirst { m ->
+                val overlapX = minOf(m.right, r.right) - maxOf(m.left, r.left)
+                val minW = minOf(m.width(), r.width()).coerceAtLeast(1)
+                val sameColumn = overlapX > minW * 0.55f
+                val closeY = (r.top - m.bottom) in -fallbackHeight..(fallbackHeight / 2)
+                val sameBand = abs(m.top - r.top) < fallbackHeight * 0.35f
+                sameColumn && (closeY || sameBand)
+            }
+            if (targetIdx >= 0) {
+                merged[targetIdx].union(r)
+            } else {
+                merged.add(Rect(r))
+            }
+        }
+
+        val bandHeight = (screenHeight / 6).coerceAtLeast(1)
+        return merged.sortedWith(compareBy({ it.top / bandHeight }, { it.left }))
+    }
+
     private fun findTubes(b: Bitmap): List<Rect> {
         val s = 4
         val w = b.width / s
@@ -421,16 +454,21 @@ class SolverService : AccessibilityService() {
             }
         }
 
-        return found.sortedWith(compareBy({ it.top / (b.height / 6) }, { it.left }))
+        if (found.isEmpty()) return emptyList()
+
+        val maxH = found.maxOf { it.height() }
+        val filtered = found.filter { it.height() >= maxH * 0.25f }
+        val baseList = if (filtered.isNotEmpty()) filtered else found
+
+        return mergeSplitTubes(baseList, maxH, b.height)
     }
 
     private fun near(a: Int, b: Int) =
         abs(Color.red(a) - Color.red(b)) +
             abs(Color.green(a) - Color.green(b)) +
-            abs(Color.blue(a) - Color.blue(b)) < 110
+            abs(Color.blue(a) - Color.blue(b)) < 75
 
     private fun sampleSegmentColor(b: Bitmap, r: Rect, segIndex: Int, unit: Double): Int {
-        // Sample slightly below top edge of each liquid layer to avoid rim highlights
         val sampleY = ((r.bottom - (segIndex + 0.35) * unit).toInt())
             .coerceIn(0, b.height - 1)
         val xCandidates = listOf(0.35f, 0.5f, 0.65f)
@@ -469,7 +507,9 @@ class SolverService : AccessibilityService() {
             }.joinToString("")
         }
 
-        if (tubes.joinToString("").groupingBy { it }.eachCount().values.any { it != 4 }) {
+        val counts = tubes.joinToString("").groupingBy { it }.eachCount()
+        if (counts.values.any { it != 4 }) {
+            Log.w(TAG, "Color counts mismatch: $counts | tubes=$tubes")
             error("Color reading failed. Restart the level first")
         }
 
@@ -523,4 +563,3 @@ class SolverService : AccessibilityService() {
         return WaterPlan(taps = taps, allPoints = allPoints, tubeCount = rects.size)
     }
 }
-
