@@ -20,7 +20,6 @@ class SolverService : AccessibilityService() {
     private lateinit var wm: WindowManager
     private var bar: LinearLayout? = null
     private var marker: View? = null
-    private var numbersView: View? = null
 
     private val empties = mutableListOf<PointF>()
     private val handler = Handler(Looper.getMainLooper())
@@ -28,6 +27,7 @@ class SolverService : AccessibilityService() {
     @Volatile private var running = false
     @Volatile private var closed = false
     private var lastTap = 0L
+    private var verifyCycles = 0
 
     override fun onServiceConnected() {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -39,7 +39,7 @@ class SolverService : AccessibilityService() {
     override fun onInterrupt() { stopRun() }
     override fun onDestroy() { closeAll(); super.onDestroy() }
 
-    // ---------- Floating Bar (with Close ✕) ----------
+    // ---------- Floating Control Bar ----------
 
     private fun showBar(state: String) {
         if (closed) return
@@ -110,7 +110,6 @@ class SolverService : AccessibilityService() {
     private fun startMark() {
         empties.clear()
         removeView(marker); marker = null
-        removeView(numbersView); numbersView = null
 
         val v = object : View(this) {
             private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -159,6 +158,7 @@ class SolverService : AccessibilityService() {
     private fun startRun() {
         removeView(marker); marker = null
         running = true
+        verifyCycles = 0
         handler.removeCallbacksAndMessages(null)
         showBar("RUN")
         handler.postDelayed({ if (running && !closed) captureAndSolve() }, 350)
@@ -168,7 +168,6 @@ class SolverService : AccessibilityService() {
         running = false
         handler.removeCallbacksAndMessages(null)
         removeView(marker); marker = null
-        removeView(numbersView); numbersView = null
         if (!closed) showBar("SOLVE")
     }
 
@@ -178,7 +177,6 @@ class SolverService : AccessibilityService() {
         handler.removeCallbacksAndMessages(null)
         empties.clear()
         removeView(marker); marker = null
-        removeView(numbersView); numbersView = null
         removeView(bar); bar = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             try { disableSelf() } catch (_: Exception) {}
@@ -186,41 +184,17 @@ class SolverService : AccessibilityService() {
         toast("Solver closed")
     }
 
-    // ---------- Numbers Overlay ----------
-
-    private fun showNumbers(rects: List<Rect>) {
-        removeView(numbersView); numbersView = null
-        val v = object : View(this) {
-            private val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(200, 0, 0, 0) }
-            private val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.YELLOW; textSize = 42f; textAlign = Paint.Align.CENTER
-                typeface = Typeface.DEFAULT_BOLD
-            }
-            override fun onDraw(canvas: Canvas) {
-                rects.forEachIndexed { i, r ->
-                    val cx = r.exactCenterX()
-                    val cy = (r.top - 30f).coerceAtLeast(60f)
-                    canvas.drawCircle(cx, cy, 30f, bg)
-                    canvas.drawText("${i + 1}", cx, cy + 14f, txt)
-                }
-            }
-        }
-        numbersView = v
-        val p = WindowManager.LayoutParams(
-            -1, -1,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        )
-        addView(v, p)
-    }
-
-    // ---------- 1. Screenshot -> 2. Think/Plan -> 3. Execute ----------
+    // ---------- 1. Screenshot -> 2. Plan -> 3. Execute Batch -> Verify ----------
 
     private fun captureAndSolve() {
         if (!running || closed) return
+        if (verifyCycles >= 8) {
+            toast("Reached max verify cycles")
+            stopRun()
+            return
+        }
+        verifyCycles++
+
         takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
             override fun onSuccess(r: ScreenshotResult) {
                 val bmp = Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)
@@ -231,8 +205,6 @@ class SolverService : AccessibilityService() {
                 Thread {
                     try {
                         val rects = findTubes(bmp)
-                        handler.post { if (running && !closed) showNumbers(rects) }
-
                         val plan = planMoves(bmp, rects)
                         bmp.recycle()
 
@@ -242,8 +214,18 @@ class SolverService : AccessibilityService() {
                             return@Thread
                         }
 
-                        toast(plan.note)
-                        handler.post { if (running && !closed) executeMoves(plan.moves, 0) }
+                        // Execute up to 6 moves per screenshot, then re-verify
+                        val batch = plan.moves.take(6)
+                        toast("${plan.note} (batch ${batch.size})")
+                        handler.post {
+                            if (running && !closed) {
+                                executeMoves(batch, 0) {
+                                    handler.postDelayed({
+                                        if (running && !closed) captureAndSolve()
+                                    }, 650L)
+                                }
+                            }
+                        }
                     } catch (e: Exception) {
                         Log.e(TAG, "Capture/solve failed", e)
                         bmp.recycle()
@@ -280,10 +262,14 @@ class SolverService : AccessibilityService() {
             }.joinToString("")
         }
 
-        val pts = rects.map { PointF(it.exactCenterX(), it.top + it.height() * 0.35f) } + empties
+        val pts = rects.map { PointF(it.exactCenterX(), it.top + it.height() * 0.25f) } + empties
         val state = (tubes + List(empties.size) { "" }).toMutableList()
 
-        // Strategy A: Exact DFS search
+        if (state.all { it.isEmpty() || (it.length == 4 && it.toSet().size == 1) }) {
+            return Plan(emptyList(), "Level already solved")
+        }
+
+        // Strategy A: Exact DFS
         val dfsMoves = mutableListOf<Pair<Int, Int>>()
         val seen = HashSet<String>()
 
@@ -313,14 +299,14 @@ class SolverService : AccessibilityService() {
 
         if (dfs(state.toMutableList())) {
             val taps = dfsMoves.map { (a, bIdx) -> pts[a] to pts[bIdx] }
-            return Plan(taps, "Exact solution: ${taps.size} pours")
+            return Plan(taps, "Exact: ${taps.size} pours")
         }
 
-        // Strategy B: Fallback legal-pour heuristic (when color counts aren't exact 4s)
-        val fallback = greedyLegalMoves(state, maxMoves = 16)
+        // Strategy B: Fallback legal-pour heuristic
+        val fallback = greedyLegalMoves(state, maxMoves = 8)
         if (fallback.isNotEmpty()) {
             val taps = fallback.map { (a, bIdx) -> pts[a] to pts[bIdx] }
-            return Plan(taps, "Approx plan: ${taps.size} pours")
+            return Plan(taps, "Approx: ${taps.size} pours")
         }
 
         return Plan(emptyList(), "No legal move found")
@@ -330,7 +316,7 @@ class SolverService : AccessibilityService() {
         val t = start.toMutableList()
         val out = mutableListOf<Pair<Int, Int>>()
         repeat(maxMoves) {
-            var best: Triple<Int, Int, Int>? = null // (score, from, to)
+            var best: Triple<Int, Int, Int>? = null
             for (i in t.indices) {
                 val from = t[i]
                 if (from.isEmpty() || (from.length == 4 && from.toSet().size == 1)) continue
@@ -359,15 +345,15 @@ class SolverService : AccessibilityService() {
         return out
     }
 
-    private fun executeMoves(moves: List<Pair<PointF, PointF>>, idx: Int) {
+    private fun executeMoves(moves: List<Pair<PointF, PointF>>, idx: Int, onDone: () -> Unit) {
         if (!running || closed) return
-        if (idx >= moves.size) { toast("Execution done"); stopRun(); return }
+        if (idx >= moves.size) { onDone(); return }
         val (fromPt, toPt) = moves[idx]
         tap(fromPt)
         handler.postDelayed({
             if (!running || closed) return@postDelayed
             tap(toPt)
-            handler.postDelayed({ executeMoves(moves, idx + 1) }, 1750L)
+            handler.postDelayed({ executeMoves(moves, idx + 1, onDone) }, 1750L)
         }, 420L)
     }
 
@@ -381,27 +367,27 @@ class SolverService : AccessibilityService() {
         )
     }
 
-    // ---------- Vision Helpers ----------
+    // ---------- Vision & Bottle Validation ----------
 
     private fun liquid(c: Int): Boolean {
         val hsv = FloatArray(3)
         Color.colorToHSV(c, hsv)
-        return hsv[1] > 0.45f && hsv[2] > 0.45f
+        return hsv[1] > 0.50f && hsv[2] > 0.50f
     }
 
     private fun near(a: Int, b: Int) =
         abs(Color.red(a) - Color.red(b)) +
             abs(Color.green(a) - Color.green(b)) +
-            abs(Color.blue(a) - Color.blue(b)) < 95
+            abs(Color.blue(a) - Color.blue(b)) < 90
 
     private fun findTubes(b: Bitmap): List<Rect> {
         val s = 4
         val w = b.width / s; val h = b.height / s
         val seen = BooleanArray(w * h)
         val raw = mutableListOf<Rect>()
-        val ys = h / 6 until h * 88 / 100
+        val ys = (h * 0.25f).toInt() until (h * 0.80f).toInt()
 
-        for (y in ys) for (x in 0 until w) {
+        for (y in ys) for (x in (w * 0.05f).toInt() until (w * 0.95f).toInt()) {
             if (seen[y * w + x] || !liquid(b.getPixel(x * s, y * s))) continue
             val r = Rect(x, y, x, y)
             val q = ArrayDeque<Int>().apply { add(y * w + x) }
@@ -419,22 +405,51 @@ class SolverService : AccessibilityService() {
                     }
                 }
             }
-            if (r.width() > w * 0.05f && r.height() > h * 0.02f) {
-                raw.add(Rect(r.left * s, r.top * s, r.right * s, r.bottom * s))
+            val rectPx = Rect(r.left * s, r.top * s, r.right * s, r.bottom * s)
+            if (rectPx.width() > b.width * 0.06f && rectPx.height() > rectPx.width() * 1.1f) {
+                raw.add(rectPx)
             }
         }
         if (raw.isEmpty()) return emptyList()
 
         val maxH = raw.maxOf { it.height() }
         val merged = mutableListOf<Rect>()
-        for (r in raw.filter { it.height() >= maxH * 0.2f }.sortedWith(compareBy({ it.left }, { it.top }))) {
+        for (r in raw.filter { it.height() >= maxH * 0.35f }.sortedWith(compareBy({ it.left }, { it.top }))) {
             val idx = merged.indexOfFirst { m ->
                 val ov = minOf(m.right, r.right) - maxOf(m.left, r.left)
-                ov > minOf(m.width(), r.width()) * 0.5f && (r.top - m.bottom) in -maxH..(maxH / 2)
+                ov > minOf(m.width(), r.width()) * 0.55f && (r.top - m.bottom) in -maxH..(maxH / 2)
             }
             if (idx >= 0) merged[idx].union(r) else merged.add(Rect(r))
         }
-        return merged.sortedWith(compareBy({ it.top / (b.height / 6).coerceAtLeast(1) }, { it.left }))
+
+        val validated = filterRealBottles(b, merged)
+        val bandH = (b.height / 4).coerceAtLeast(1)
+        return validated.sortedWith(compareBy({ it.top / bandH }, { it.left }))
+    }
+
+    private fun filterRealBottles(b: Bitmap, rects: List<Rect>): List<Rect> {
+        if (rects.size <= 2) return rects
+
+        val widths = rects.map { it.width() }.sorted()
+        val heights = rects.map { it.height() }.sorted()
+        val medW = widths[widths.size / 2].coerceAtLeast(1)
+        val medH = heights[heights.size / 2].coerceAtLeast(1)
+
+        return rects.filter { r ->
+            val goodSize = r.width() in (medW * 0.65).toInt()..(medW * 1.45).toInt() &&
+                r.height() in (medH * 0.60).toInt()..(medH * 1.45).toInt()
+            val tallEnough = r.height() > r.width() * 1.30f && r.width() < b.width * 0.25f
+
+            var liquidHits = 0
+            for (yf in listOf(0.35f, 0.6f, 0.85f)) {
+                val sy = (r.top + r.height() * yf).toInt().coerceIn(0, b.height - 1)
+                for (xf in listOf(0.35f, 0.5f, 0.65f)) {
+                    val sx = (r.left + r.width() * xf).toInt().coerceIn(0, b.width - 1)
+                    if (liquid(b.getPixel(sx, sy))) liquidHits++
+                }
+            }
+            goodSize && tallEnough && liquidHits >= 2
+        }
     }
 
     private fun toast(msg: String) = handler.post {
