@@ -1,3 +1,7 @@
+Narito ang buong SolverService.kt na may:
+ * Deduplicated empties + state mapping (buildPointsAndState) para hindi madoble ang tap points at hindi malito ang solver kapag napuno na ang empty tubes.
+ * Anti-freeze DFS cap (seen.size > 25000) + mistouch/no-change recovery + toast feedback kapag nag-re-check.
+ * Floating bar na may SOLVE / GO / STOP, CONT, CLR, at ✕ close button (nagdi-disable ng service).
 package com.example.watersort
 
 import android.accessibilityservice.AccessibilityService
@@ -9,6 +13,7 @@ import android.view.*
 import android.view.accessibility.AccessibilityEvent
 import android.widget.*
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 class SolverService : AccessibilityService() {
@@ -229,7 +234,7 @@ class SolverService : AccessibilityService() {
                 Thread {
                     try {
                         val rects = findTubes(bmp)
-                        val (state, pts) = extractState(bmp, rects)
+                        val (state, pts) = buildPointsAndState(bmp, rects)
                         bmp.recycle()
 
                         val sig = state.joinToString("|")
@@ -238,6 +243,10 @@ class SolverService : AccessibilityService() {
                         } else {
                             sameBoardCount = 0
                             lastBoardSig = sig
+                        }
+
+                        if (sameBoardCount >= 2) {
+                            toast("Re-checking...")
                         }
 
                         if (state.isNotEmpty() && state.all { it.isEmpty() || (it.length == 4 && it.toSet().size == 1) }) {
@@ -252,7 +261,7 @@ class SolverService : AccessibilityService() {
                                 toast("Stuck — fix mistouch, then tap CONT")
                                 handler.post { stopRun() }
                             } else {
-                                handler.postDelayed({ if (running && !closed) loopStep() }, 1200L)
+                                handler.postDelayed({ if (running && !closed) loopStep() }, 1100L)
                             }
                             return@Thread
                         }
@@ -279,19 +288,19 @@ class SolverService : AccessibilityService() {
                     } catch (e: Exception) {
                         Log.e(TAG, "Step failed", e)
                         bmp.recycle()
-                        handler.postDelayed({ if (running && !closed) loopStep() }, 1200L)
+                        handler.postDelayed({ if (running && !closed) loopStep() }, 1100L)
                     }
                 }.start()
             }
 
             override fun onFailure(code: Int) {
                 toast("Screenshot err $code")
-                handler.postDelayed({ if (running && !closed) loopStep() }, 1200L)
+                handler.postDelayed({ if (running && !closed) loopStep() }, 1100L)
             }
         })
     }
 
-    private fun extractState(b: Bitmap, rects: List<Rect>): Pair<List<String>, List<PointF>> {
+    private fun buildPointsAndState(b: Bitmap, rects: List<Rect>): Pair<List<String>, List<PointF>> {
         if (rects.isEmpty()) return emptyList<String>() to empties
         val unit = rects.maxOf { it.height() } / 4.0
         val palette = mutableListOf<Int>()
@@ -308,40 +317,48 @@ class SolverService : AccessibilityService() {
             }.joinToString("")
         }
 
-        val pts = rects.map { PointF(it.exactCenterX(), it.top + it.height() * 0.25f) } + empties
-        val state = tubes + List(empties.size) { "" }
+        val pts = rects.map { PointF(it.exactCenterX(), it.top + it.height() * 0.25f) }.toMutableList()
+        val extraEmpties = empties.filter { e ->
+            pts.none { p -> hypot(p.x - e.x, p.y - e.y) < 80f }
+        }
+        pts.addAll(extraEmpties)
+
+        val state = tubes.toMutableList()
+        repeat(extraEmpties.size) { state.add("") }
         return state to pts
     }
 
     private fun pickNextMove(state: List<String>, avoidSameBoard: Boolean): Pair<Int, Int>? {
         if (state.isEmpty()) return null
 
-        val dfsMoves = mutableListOf<Pair<Int, Int>>()
-        val seen = HashSet<String>()
-        fun dfs(t: MutableList<String>): Boolean {
-            if (t.all { it.isEmpty() || (it.length == 4 && it.toSet().size == 1) }) return true
-            if (seen.size > 80000 || !seen.add(t.joinToString("|"))) return false
-            for (i in t.indices) {
-                val from = t[i]; if (from.isEmpty()) continue
-                val top = from.last()
-                val cnt = from.length - from.trimEnd(top).length
-                for (j in t.indices.sortedBy { t[it].isEmpty() }) {
-                    val to = t[j]
-                    if (i == j || to.length == 4) continue
-                    if (to.isNotEmpty() && to.last() != top) continue
-                    if (to.isEmpty() && cnt == from.length) continue
-                    val k = minOf(cnt, 4 - to.length)
-                    t[i] = from.dropLast(k); t[j] = to + top.toString().repeat(k)
-                    dfsMoves.add(i to j)
-                    if (dfs(t)) return true
-                    dfsMoves.removeAt(dfsMoves.size - 1)
-                    t[i] = from; t[j] = to
+        if (!avoidSameBoard) {
+            val dfsMoves = mutableListOf<Pair<Int, Int>>()
+            val seen = HashSet<String>()
+            fun dfs(t: MutableList<String>): Boolean {
+                if (t.all { it.isEmpty() || (it.length == 4 && it.toSet().size == 1) }) return true
+                if (seen.size > 25000 || !seen.add(t.joinToString("|"))) return false
+                for (i in t.indices) {
+                    val from = t[i]; if (from.isEmpty()) continue
+                    val top = from.last()
+                    val cnt = from.length - from.trimEnd(top).length
+                    for (j in t.indices.sortedBy { t[it].isEmpty() }) {
+                        val to = t[j]
+                        if (i == j || to.length == 4) continue
+                        if (to.isNotEmpty() && to.last() != top) continue
+                        if (to.isEmpty() && cnt == from.length) continue
+                        val k = minOf(cnt, 4 - to.length)
+                        t[i] = from.dropLast(k); t[j] = to + top.toString().repeat(k)
+                        dfsMoves.add(i to j)
+                        if (dfs(t)) return true
+                        dfsMoves.removeAt(dfsMoves.size - 1)
+                        t[i] = from; t[j] = to
+                    }
                 }
+                return false
             }
-            return false
-        }
-        if (!avoidSameBoard && dfs(state.toMutableList()) && dfsMoves.isNotEmpty()) {
-            return dfsMoves.first()
+            if (dfs(state.toMutableList()) && dfsMoves.isNotEmpty()) {
+                return dfsMoves.first()
+            }
         }
 
         var best: Triple<Int, Int, Int>? = null
@@ -360,7 +377,7 @@ class SolverService : AccessibilityService() {
                 var score = k * 10
                 if (to.isNotEmpty()) score += 25
                 if (to.length + k == 4 && (to + top.toString().repeat(k)).toSet().size == 1) score += 50
-                if (avoidSameBoard) score += (i * 3 + j) % 11
+                if (avoidSameBoard) score += (i * 7 + j * 13) % 19
                 if (best == null || score > best!!.first) best = Triple(score, i, j)
             }
         }
@@ -474,3 +491,4 @@ class SolverService : AccessibilityService() {
         }
     }
 }
+
