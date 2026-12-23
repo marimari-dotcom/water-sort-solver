@@ -1,7 +1,4 @@
-Narito ang buong SolverService.kt na may:
- * Deduplicated empties + state mapping (buildPointsAndState) para hindi madoble ang tap points at hindi malito ang solver kapag napuno na ang empty tubes.
- * Anti-freeze DFS cap (seen.size > 25000) + mistouch/no-change recovery + toast feedback kapag nag-re-check.
- * Floating bar na may SOLVE / GO / STOP, CONT, CLR, at ✕ close button (nagdi-disable ng service).
+
 package com.example.watersort
 
 import android.accessibilityservice.AccessibilityService
